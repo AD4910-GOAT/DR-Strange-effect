@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Dr. Strange AR – Magic Shield</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0a0a0f;
+      font-family: 'Segoe UI', sans-serif;
+      overflow: hidden;
+      color: #fff;
+    }
+
+    #container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* ── webcam video (mirrored, hidden beneath canvas) ── */
+    #video {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      opacity: 0;           /* hidden – canvas draws it */
+    }
+
+    /* ── main AR canvas ── */
+    #canvas {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* ── loading overlay ── */
+    #overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(ellipse at center, #0d0d1a 0%, #000 100%);
+      z-index: 10;
+      transition: opacity 0.8s ease;
+    }
+
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+
+    .logo-ring {
+      width: 120px; height: 120px;
+      border-radius: 50%;
+      border: 3px solid transparent;
+      border-top-color: #ff6a00;
+      border-right-color: #ff9d00;
+      animation: spin 1.2s linear infinite;
+      box-shadow: 0 0 30px #ff6a0088, inset 0 0 20px #ff6a0033;
+      margin-bottom: 28px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #overlay h1 {
+      font-size: 2rem;
+      background: linear-gradient(135deg, #ff6a00, #ffb347, #ff6a00);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+
+    #overlay p {
+      color: #aaa;
+      font-size: 0.9rem;
+      letter-spacing: 1px;
+    }
+
+    /* ── HUD ── */
+    #hud {
+      position: absolute;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 0.75rem;
+      letter-spacing: 2px;
+      color: rgba(255,150,30,0.6);
+      text-transform: uppercase;
+      z-index: 5;
+      pointer-events: none;
+    }
+
+    #corner-tl, #corner-tr, #corner-bl, #corner-br {
+      position: absolute;
+      width: 40px; height: 40px;
+      z-index: 5;
+      opacity: 0.5;
+      pointer-events: none;
+    }
+    #corner-tl { top: 16px; left: 16px; border-top: 2px solid #ff6a00; border-left: 2px solid #ff6a00; }
+    #corner-tr { top: 16px; right: 16px; border-top: 2px solid #ff6a00; border-right: 2px solid #ff6a00; }
+    #corner-bl { bottom: 16px; left: 16px; border-bottom: 2px solid #ff6a00; border-left: 2px solid #ff6a00; }
+    #corner-br { bottom: 16px; right: 16px; border-bottom: 2px solid #ff6a00; border-right: 2px solid #ff6a00; }
+  </style>
+</head>
+<body>
+<div id="container">
+  <video id="video" playsinline></video>
+  <canvas id="canvas"></canvas>
+
+  <!-- Loading overlay -->
+  <div id="overlay">
+    <div class="logo-ring"></div>
+    <h1>Dr. Strange AR</h1>
+    <p id="status-text">Initialising sorcery…</p>
+  </div>
+
+  <!-- Corner brackets -->
+  <div id="corner-tl"></div>
+  <div id="corner-tr"></div>
+  <div id="corner-bl"></div>
+  <div id="corner-br"></div>
+
+  <div id="hud">Open your palm to cast the shield</div>
+</div>
+
+<!-- MediaPipe CDN -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+
+<script>
+// ─────────────────────────────────────────────
+//  Globals
+// ─────────────────────────────────────────────
+const video   = document.getElementById('video');
+const canvas  = document.getElementById('canvas');
+const ctx     = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const statusEl= document.getElementById('status-text');
+
+let handResults = null;
+let shieldAngle = 0;          // outer ring rotation
+let innerAngle  = 0;          // inner ring counter-rotation
+let runeAngle   = 0;          // rune wheel
+let sparkles    = [];         // particle list
+let time        = 0;
+
+// ─────────────────────────────────────────────
+//  Resize canvas to window
+// ─────────────────────────────────────────────
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─────────────────────────────────────────────
+//  MediaPipe Hands setup
+// ─────────────────────────────────────────────
+statusEl.textContent = 'Loading MediaPipe…';
+
+const hands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.75,
+  minTrackingConfidence: 0.75
+});
+
+hands.onResults(results => {
+  handResults = results;
+});
+
+// Start camera
+const camera = new Camera(video, {
+  onFrame: async () => { await hands.send({ image: video }); },
+  width: 1280, height: 720
+});
+
+camera.start().then(() => {
+  statusEl.textContent = 'Calibrating…';
+  setTimeout(() => {
+    overlay.classList.add('hidden');
+  }, 1800);
+}).catch(err => {
+  statusEl.textContent = 'Camera error: ' + err.message;
+});
+
+// ─────────────────────────────────────────────
+//  Helper – palm centre from landmarks
+// ─────────────────────────────────────────────
+function palmCenter(landmarks, W, H) {
+  // average of wrist (0) + MCP joints (5,9,13,17)
+  const ids = [0, 5, 9, 13, 17];
+  let sx = 0, sy = 0;
+  ids.forEach(i => { sx += landmarks[i].x; sy += landmarks[i].y; });
+  return { x: (1 - sx/ids.length) * W, y: (sy/ids.length) * H };
+}
+
+// ─────────────────────────────────────────────
+//  Helper – average hand size (wrist → middle finger MCP)
+// ─────────────────────────────────────────────
+function handScale(landmarks, W, H) {
+  const w  = landmarks[0];
+  const m  = landmarks[9];
+  const dx = (m.x - w.x) * W;
+  const dy = (m.y - w.y) * H;
+  return Math.sqrt(dx*dx + dy*dy) * 2.2;
+}
+
+// ─────────────────────────────────────────────
+//  Spawn sparkle particles
+// ─────────────────────────────────────────────
+function spawnSparkle(cx, cy, r) {
+  const angle  = Math.random() * Math.PI * 2;
+  const radius = r * (0.7 + Math.random() * 0.5);
+  sparkles.push({
+    x: cx + Math.cos(angle) * radius,
+    y: cy + Math.sin(angle) * radius,
+    vx: (Math.random()-0.5) * 2,
+    vy: (Math.random()-0.5) * 2 - 1,
+    life: 1,
+    decay: 0.015 + Math.random()*0.025,
+    size: 1 + Math.random() * 3,
+    hue: 25 + Math.random() * 20   // orange-gold range
+  });
+}
+
+function updateSparkles() {
+  sparkles = sparkles.filter(s => s.life > 0);
+  sparkles.forEach(s => {
+    s.x += s.vx; s.y += s.vy;
+    s.life -= s.decay;
+  });
+}
+
+function drawSparkles() {
+  sparkles.forEach(s => {
+    ctx.save();
+    ctx.globalAlpha = s.life * 0.9;
+    ctx.shadowBlur  = 10;
+    ctx.shadowColor = `hsl(${s.hue},100%,60%)`;
+    ctx.fillStyle   = `hsl(${s.hue},100%,75%)`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.size * s.life, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  });
+}
+
+// ─────────────────────────────────────────────
+//  Draw the magic shield
+// ─────────────────────────────────────────────
+function drawShield(cx, cy, r, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(cx, cy);
+
+  // ── Pulsing ambient glow (ground) ──────────
+  const pulse = 0.85 + 0.15 * Math.sin(time * 0.05);
+  const grd = ctx.createRadialGradient(0,0,r*0.1,0,0,r*1.5);
+  grd.addColorStop(0,   `rgba(255,130,20,${0.18*pulse})`);
+  grd.addColorStop(0.5, `rgba(255,80,0,${0.09*pulse})`);
+  grd.addColorStop(1,   'rgba(0,0,0,0)');
+  ctx.beginPath();
+  ctx.arc(0,0,r*1.5,0,Math.PI*2);
+  ctx.fillStyle = grd;
+  ctx.fill();
+
+  // ── OUTER RING (rotating) ──────────────────
+  ctx.save();
+  ctx.rotate(shieldAngle);
+  drawRing(r, 4,  '#ff6a00', '#ffb347', 24, r*0.08);
+  ctx.restore();
+
+  // ── MIDDLE RING (counter-rotating) ────────
+  ctx.save();
+  ctx.rotate(-innerAngle);
+  drawRing(r*0.72, 3, '#ff9d00', '#ffe066', 18, r*0.06);
+  drawTickMarks(r*0.72, 36, r*0.04);
+  ctx.restore();
+
+  // ── INNER RING (static rune wheel) ────────
+  ctx.save();
+  ctx.rotate(runeAngle);
+  drawRing(r*0.45, 2.5, '#ffd000', '#fff5b0', 12, r*0.05);
+  drawRunes(r*0.45, 8);
+  ctx.restore();
+
+  // ── SACRED GEOMETRY CORE ──────────────────
+  drawSriYantra(r*0.35);
+
+  // ── Innermost orb ─────────────────────────
+  const orbGrd = ctx.createRadialGradient(0,0,0,0,0,r*0.18);
+  orbGrd.addColorStop(0,   `rgba(255,255,200,${0.95*pulse})`);
+  orbGrd.addColorStop(0.4, `rgba(255,160,30,${0.7*pulse})`);
+  orbGrd.addColorStop(1,   'rgba(255,80,0,0)');
+  ctx.beginPath();
+  ctx.arc(0,0,r*0.18,0,Math.PI*2);
+  ctx.fillStyle = orbGrd;
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// Glowing ring with arc segments
+function drawRing(radius, lw, c1, c2, segs, gap) {
+  const total   = Math.PI * 2;
+  const segAng  = total / segs;
+  const gapAng  = gap / radius;        // gap in radians
+
+  for (let i = 0; i < segs; i++) {
+    const start = i * segAng + gapAng * 0.5;
+    const end   = start + segAng - gapAng;
+
+    ctx.beginPath();
+    ctx.arc(0,0,radius,start,end);
+
+    const grd = ctx.createLinearGradient(
+      Math.cos(start)*radius, Math.sin(start)*radius,
+      Math.cos(end)*radius,   Math.sin(end)*radius
+    );
+    grd.addColorStop(0, c1);
+    grd.addColorStop(1, c2);
+
+    ctx.strokeStyle = grd;
+    ctx.lineWidth   = lw;
+    ctx.shadowBlur  = 20;
+    ctx.shadowColor = c1;
+    ctx.stroke();
+  }
+}
+
+// Tick / scale marks
+function drawTickMarks(radius, count, size) {
+  ctx.shadowBlur  = 6;
+  ctx.shadowColor = '#ff9d00';
+  ctx.strokeStyle = '#ffb34799';
+  ctx.lineWidth   = 1;
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2;
+    const inner = radius - size * 0.5;
+    const outer = radius + size * 0.5;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a)*inner, Math.sin(a)*inner);
+    ctx.lineTo(Math.cos(a)*outer, Math.sin(a)*outer);
+    ctx.stroke();
+  }
+}
+
+// Rune-like glyphs on a ring
+function drawRunes(radius, count) {
+  ctx.save();
+  ctx.font = `${radius * 0.25}px serif`;
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowBlur  = 14;
+  ctx.shadowColor = '#ffd000';
+  ctx.fillStyle   = '#ffd000cc';
+
+  const glyphs = ['✦','⊕','◈','⊗','✧','⊙','◉','⊛'];
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2;
+    const x = Math.cos(a) * radius;
+    const y = Math.sin(a) * radius;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(a + Math.PI/2);
+    ctx.fillText(glyphs[i % glyphs.length], 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+// Sri-Yantra-like triangles + pentagrams
+function drawSriYantra(r) {
+  // Outer triangle (up)
+  tri(r, 0,        '#ff9d0099', 1.5, 12);
+  // Outer triangle (down)
+  tri(r, Math.PI,  '#ffd00099', 1.5, 12);
+  // Inner triangle (up)
+  tri(r*0.6, 0,    '#fff5b099', 1,   8);
+  // Inner triangle (down)
+  tri(r*0.6, Math.PI, '#ff9d0088', 1, 8);
+
+  // Central dot
+  ctx.beginPath();
+  ctx.arc(0,0,r*0.07,0,Math.PI*2);
+  ctx.fillStyle   = '#fff5b0';
+  ctx.shadowBlur  = 20;
+  ctx.shadowColor = '#ffd000';
+  ctx.fill();
+}
+
+function tri(r, offset, color, lw, blur) {
+  ctx.beginPath();
+  for (let i = 0; i < 3; i++) {
+    const a = offset + (i / 3) * Math.PI * 2 - Math.PI/2;
+    i === 0
+      ? ctx.moveTo(Math.cos(a)*r, Math.sin(a)*r)
+      : ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r);
+  }
+  ctx.closePath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth   = lw;
+  ctx.shadowBlur  = blur;
+  ctx.shadowColor = color;
+  ctx.stroke();
+}
+
+// ─────────────────────────────────────────────
+//  Draw palm skeleton (subtle)
+// ─────────────────────────────────────────────
+function drawSkeleton(landmarks, W, H) {
+  const connections = [
+    [0,1],[1,2],[2,3],[3,4],
+    [0,5],[5,6],[6,7],[7,8],
+    [0,9],[9,10],[10,11],[11,12],
+    [0,13],[13,14],[14,15],[15,16],
+    [0,17],[17,18],[18,19],[19,20],
+    [5,9],[9,13],[13,17]
+  ];
+
+  ctx.save();
+  ctx.lineWidth   = 1;
+  ctx.strokeStyle = 'rgba(255,150,30,0.25)';
+  ctx.shadowBlur  = 6;
+  ctx.shadowColor = 'rgba(255,150,30,0.4)';
+
+  connections.forEach(([a,b]) => {
+    const p1 = landmarks[a], p2 = landmarks[b];
+    ctx.beginPath();
+    ctx.moveTo((1-p1.x)*W, p1.y*H);
+    ctx.lineTo((1-p2.x)*W, p2.y*H);
+    ctx.stroke();
+  });
+
+  // Joints
+  landmarks.forEach(lm => {
+    ctx.beginPath();
+    ctx.arc((1-lm.x)*W, lm.y*H, 2.5, 0, Math.PI*2);
+    ctx.fillStyle   = 'rgba(255,200,80,0.45)';
+    ctx.shadowBlur  = 8;
+    ctx.shadowColor = '#ff9d00';
+    ctx.fill();
+  });
+
+  ctx.restore();
+}
+
+// ─────────────────────────────────────────────
+//  Main render loop
+// ─────────────────────────────────────────────
+function render() {
+  requestAnimationFrame(render);
+  time++;
+
+  const W = canvas.width;
+  const H = canvas.height;
+
+  // Mirror webcam onto canvas
+  ctx.save();
+  ctx.scale(-1, 1);
+  ctx.drawImage(video, -W, 0, W, H);
+  ctx.restore();
+
+  // Dark-glass overlay for mood
+  ctx.fillStyle = 'rgba(5,3,15,0.35)';
+  ctx.fillRect(0,0,W,H);
+
+  // Angle increments
+  shieldAngle += 0.008;
+  innerAngle  += 0.013;
+  runeAngle   += 0.005;
+
+  updateSparkles();
+  drawSparkles();
+
+  if (handResults && handResults.multiHandLandmarks) {
+    handResults.multiHandLandmarks.forEach(landmarks => {
+      const pc = palmCenter(landmarks, W, H);
+      const r  = handScale(landmarks, W, H);
+
+      // Spawn particles
+      if (time % 3 === 0) spawnSparkle(pc.x, pc.y, r);
+
+      // Draw subtle skeleton under shield
+      drawSkeleton(landmarks, W, H);
+
+      // Shield fade-in alpha tied to nothing – always 1 when hand present
+      drawShield(pc.x, pc.y, r, 1.0);
+    });
+  }
+}
+
+render();
+</script>
+</body>
+</html>
